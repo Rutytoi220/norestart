@@ -1,0 +1,14 @@
+# Binaries
+/norestart
+/dist/
+*.exe
+
+# Local scratch / IDE
+.DS_Store
+__pycache__/
+*.pyc
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

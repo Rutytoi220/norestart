@@ -1,0 +1,15 @@
+{
+  "listen": "127.0.0.1:4747",
+  "apps": [
+    {
+      "name": "floorp",
+      "watch": ["~/.floorp"],
+      "include": ["userChrome.css", "userContent.css", "*.js", "*.json", "*.xpi"],
+      "exclude": ["cache2", "storage", "startupCache", "thumbnails", "datareporting", "*.sqlite*"],
+      "debounce_ms": 300,
+      "apply": [
+        { "type": "bus" }
+      ]
+    }
+  ]
+}

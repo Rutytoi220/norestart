@@ -1,0 +1,147 @@
+/**
+ * norestart drop-in SDK for JavaScript / TypeScript.
+ * Works with zero dependencies in:
+ *   - Node.js / Electron / Vesktop (main or renderer)
+ *   - Firefox / Floorp WebExtensions & browser pages
+ *   - Bun / Deno
+ *
+ * Usage:
+ *   import { connect } from "./norestart.js";
+ *   connect({
+ *     app: "vesktop",
+ *     onChange: async (event) => {
+ *       console.log("Applying changes without restart:", event.paths);
+ *       await reloadPlugins(event.paths);
+ *     },
+ *   });
+ */
+
+export function connect(options = {}) {
+  const env = typeof process !== "undefined" && process.env ? process.env : {};
+  const url = (options.url || env.NORESTART_URL || "http://127.0.0.1:4747").replace(/\/$/, "");
+  const app = options.app || env.NORESTART_APP || "";
+  const token = options.token || env.NORESTART_TOKEN || "";
+  const onChange = options.onChange || (() => {});
+  const onError = options.onError || (() => {});
+  const reconnectMs = options.reconnectMs || 2000;
+
+  let closed = false;
+  let timer = null;
+  let source = null;
+  let controller = null;
+
+  const params = new URLSearchParams();
+  if (app) params.set("app", app);
+  if (token) params.set("token", token);
+  const eventsURL = `${url}/events${params.toString() ? `?${params.toString()}` : ""}`;
+
+  async function ack(applied, message = "") {
+    try {
+      const headers = { "Content-Type": "application/json" };
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+      await fetch(`${url}/ack`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ app, applied, message }),
+      });
+    } catch {
+      // Ignore ack failures; bus may have restarted.
+    }
+  }
+
+  async function handleEvent(ev) {
+    try {
+      await onChange(ev);
+      await ack(true, "applied");
+    } catch (err) {
+      await ack(false, String(err));
+      onError(err);
+    }
+  }
+
+  function scheduleReconnect() {
+    if (closed) return;
+    clearTimeout(timer);
+    timer = setTimeout(start, reconnectMs);
+  }
+
+  function startWithEventSource() {
+    source = new EventSource(eventsURL);
+    source.onmessage = (msg) => {
+      if (!msg.data) return;
+      try {
+        handleEvent(JSON.parse(msg.data));
+      } catch (err) {
+        onError(err);
+      }
+    };
+    source.onerror = () => {
+      if (source) {
+        source.close();
+        source = null;
+      }
+      scheduleReconnect();
+    };
+  }
+
+  async function startWithFetch() {
+    controller = new AbortController();
+    try {
+      const headers = {};
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+      const res = await fetch(eventsURL, { headers, signal: controller.signal });
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const line of lines) {
+          if (line.startsWith("data: ")) {
+            try {
+              handleEvent(JSON.parse(line.slice(6)));
+            } catch (err) {
+              onError(err);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (!closed) onError(err);
+    } finally {
+      controller = null;
+      scheduleReconnect();
+    }
+  }
+
+  function start() {
+    if (closed) return;
+    if (typeof EventSource !== "undefined") {
+      startWithEventSource();
+    } else {
+      startWithFetch();
+    }
+  }
+
+  start();
+
+  return {
+    close() {
+      closed = true;
+      clearTimeout(timer);
+      if (source) source.close();
+      if (controller) controller.abort();
+    },
+  };
+}
+
+// CommonJS compatibility
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { connect };
+}
