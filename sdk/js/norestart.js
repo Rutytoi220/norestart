@@ -5,10 +5,19 @@
  *   - Firefox / Floorp WebExtensions & browser pages
  *   - Bun / Deno
  *
+ * Security notes:
+ *   - When `token` is set, this SDK prefers streaming `fetch()` with an
+ *     `Authorization: Bearer <token>` header so the token is not exposed in URLs.
+ *   - Native `EventSource` cannot send `Authorization` headers, so it is only
+ *     used when `fetch` streaming is unavailable (falling back to `?token=`).
+ *   - On HTTP 204, 401, or 403 responses, reconnects stop automatically to avoid
+ *     hammering the bus in a retry loop.
+ *
  * Usage:
  *   import { connect } from "./norestart.js";
  *   connect({
  *     app: "vesktop",
+ *     token: process.env.NORESTART_TOKEN,
  *     onChange: async (event) => {
  *       console.log("Applying changes without restart:", event.paths);
  *       await reloadPlugins(event.paths);
@@ -30,10 +39,13 @@ export function connect(options = {}) {
   let source = null;
   let controller = null;
 
-  const params = new URLSearchParams();
-  if (app) params.set("app", app);
-  if (token) params.set("token", token);
-  const eventsURL = `${url}/events${params.toString() ? `?${params.toString()}` : ""}`;
+  function buildEventsURL(includeTokenInQuery) {
+    const params = new URLSearchParams();
+    if (app) params.set("app", app);
+    if (includeTokenInQuery && token) params.set("token", token);
+    const qs = params.toString();
+    return `${url}/events${qs ? `?${qs}` : ""}`;
+  }
 
   async function ack(applied, message = "") {
     try {
@@ -59,6 +71,19 @@ export function connect(options = {}) {
     }
   }
 
+  function stopReconnecting() {
+    closed = true;
+    clearTimeout(timer);
+    if (source) {
+      source.close();
+      source = null;
+    }
+    if (controller) {
+      controller.abort();
+      controller = null;
+    }
+  }
+
   function scheduleReconnect() {
     if (closed) return;
     clearTimeout(timer);
@@ -66,7 +91,7 @@ export function connect(options = {}) {
   }
 
   function startWithEventSource() {
-    source = new EventSource(eventsURL);
+    source = new EventSource(buildEventsURL(true));
     source.onmessage = (msg) => {
       if (!msg.data) return;
       try {
@@ -76,9 +101,16 @@ export function connect(options = {}) {
       }
     };
     source.onerror = () => {
+      // Native EventSource closes itself (readyState === CLOSED) on 204/fatal errors.
+      const fatal = source && source.readyState === 2;
       if (source) {
         source.close();
         source = null;
+      }
+      if (fatal) {
+        onError(new Error("norestart SSE stream rejected or closed (check token/origin)"));
+        stopReconnecting();
+        return;
       }
       scheduleReconnect();
     };
@@ -86,10 +118,19 @@ export function connect(options = {}) {
 
   async function startWithFetch() {
     controller = new AbortController();
+    let shouldReconnect = true;
     try {
-      const headers = {};
+      const headers = { Accept: "text/event-stream" };
       if (token) headers["Authorization"] = `Bearer ${token}`;
-      const res = await fetch(eventsURL, { headers, signal: controller.signal });
+      const res = await fetch(buildEventsURL(false), { headers, signal: controller.signal });
+
+      // Stop retrying on permanent auth/policy rejections or 204 No Content.
+      if (res.status === 204 || res.status === 401 || res.status === 403) {
+        shouldReconnect = false;
+        onError(new Error(`norestart SSE rejected with HTTP ${res.status}`));
+        stopReconnecting();
+        return;
+      }
       if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
 
       const reader = res.body.getReader();
@@ -102,7 +143,8 @@ export function connect(options = {}) {
         buf += decoder.decode(value, { stream: true });
         const lines = buf.split("\n");
         buf = lines.pop() || "";
-        for (const line of lines) {
+        for (const rawLine of lines) {
+          const line = rawLine.replace(/\r$/, "");
           if (line.startsWith("data: ")) {
             try {
               handleEvent(JSON.parse(line.slice(6)));
@@ -116,28 +158,27 @@ export function connect(options = {}) {
       if (!closed) onError(err);
     } finally {
       controller = null;
-      scheduleReconnect();
+      if (shouldReconnect) scheduleReconnect();
     }
   }
 
   function start() {
     if (closed) return;
-    if (typeof EventSource !== "undefined") {
+    // Prefer fetch streaming when available (especially when sending a Bearer token).
+    if (typeof fetch === "function" && typeof ReadableStream !== "undefined") {
+      startWithFetch();
+    } else if (typeof EventSource !== "undefined") {
       startWithEventSource();
     } else {
-      startWithFetch();
+      onError(new Error("neither fetch streaming nor EventSource is available in this runtime"));
+      stopReconnecting();
     }
   }
 
   start();
 
   return {
-    close() {
-      closed = true;
-      clearTimeout(timer);
-      if (source) source.close();
-      if (controller) controller.abort();
-    },
+    close: stopReconnecting,
   };
 }
 

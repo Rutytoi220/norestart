@@ -24,6 +24,7 @@ type AppConfig struct {
 	Exclude    []string     `json:"exclude,omitempty"`
 	DebounceMs int          `json:"debounce_ms,omitempty"` // default: 250
 	IntervalMs int          `json:"interval_ms,omitempty"` // poll interval default: 400
+	HashDedupe bool         `json:"hash_dedupe,omitempty"` // skip reloads when file bytes didn't actually change
 	Command    []string     `json:"command,omitempty"`     // optional command for `norestart run`
 	Cwd        string       `json:"cwd,omitempty"`
 	Apply      []ApplyStep  `json:"apply"`
@@ -45,6 +46,22 @@ const DefaultListen = "127.0.0.1:4747"
 var DefaultFileNames = []string{
 	"norestart.json",
 	".norestart.json",
+}
+
+// DefaultExcludePatterns returns ignore patterns that prevent event storms in noisy app/browser profiles.
+func DefaultExcludePatterns() []string {
+	return []string{
+		".git",
+		"node_modules",
+		"*.swp",
+		"*.swo",
+		"*.tmp",
+		"*~",
+		".DS_Store",
+		"cache2",
+		"*.sqlite-wal",
+		"*.sqlite-shm",
+	}
 }
 
 // Load reads and validates a JSON config file.
@@ -100,15 +117,7 @@ func (c *Config) ApplyDefaults() {
 			c.Apps[i].IntervalMs = 400
 		}
 		if len(c.Apps[i].Exclude) == 0 {
-			c.Apps[i].Exclude = []string{
-				".git",
-				"node_modules",
-				"*.swp",
-				"*.swo",
-				"*.tmp",
-				"*~",
-				".DS_Store",
-			}
+			c.Apps[i].Exclude = DefaultExcludePatterns()
 		}
 		if len(c.Apps[i].Apply) == 0 {
 			c.Apps[i].Apply = []ApplyStep{{Type: "bus"}}

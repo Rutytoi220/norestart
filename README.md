@@ -101,6 +101,18 @@ go norestart.Connect(ctx, norestart.Options{
 })
 ```
 
+### Rust
+
+Copy [`sdk/rust/norestart.rs`](sdk/rust/norestart.rs):
+
+```rust
+mod norestart;
+
+norestart::spawn_listener("my-rust-app", |json_event| {
+    println!("Hot applying: {json_event}");
+});
+```
+
 ### Shell / Bash
 
 Use [`sdk/shell/norestart.sh`](sdk/shell/norestart.sh):
@@ -111,48 +123,45 @@ Use [`sdk/shell/norestart.sh`](sdk/shell/norestart.sh):
 
 ---
 
-## Configuration (`norestart.json`)
+## Commands
 
-```json
-{
-  "listen": "127.0.0.1:4747",
-  "token": "",
-  "apps": [
-    {
-      "name": "vesktop",
-      "watch": [
-        "~/.config/vesktop/settings",
-        "~/.config/vesktop/themes",
-        "~/.config/vesktop/plugins"
-      ],
-      "include": ["*.js", "*.ts", "*.css", "*.json"],
-      "debounce_ms": 300,
-      "apply": [
-        { "type": "bus" }
-      ]
-    }
-  ]
-}
-```
+- `norestart init [--preset <name>] [--out norestart.json]` — create a config (`generic`, `vesktop`, `floorp`, `zen`, `electron`, `waybar`, `hyprland`, `dunst`)
+- `norestart presets` — list built-in presets
+- `norestart watch [-c norestart.json] [--listen addr] [--token tok]` — watch files and apply changes live
+- `norestart serve [--listen addr] [--token tok]` — run only the local SSE event bus
+- `norestart run [-c file] [--watch path] -- <command...>` — wrap an app with `NORESTART_URL`, `NORESTART_APP`, and auto-generated `NORESTART_TOKEN`
+- `norestart emit --app <name> [--path file]...` — trigger a manual reload event
+- `norestart status [--url http://127.0.0.1:4747] [--token tok]` — show subscribers, recent events, and recent acks
+- `norestart doctor [-c norestart.json]` — validate config, watched paths, and required binaries
 
-### Apply step types
+Note: the `dunst` preset uses `dunstctl reload` (not `SIGUSR1`/`SIGUSR2`, which pause/unpause Dunst).
 
-- `{"type": "bus"}` — broadcasts the change event over SSE to any connected drop-in SDK.
-- `{"type": "http", "url": "http://127.0.0.1:9000/reload"}` — sends an HTTP POST with the change JSON.
-- `{"type": "signal", "signal": "SIGUSR2", "process": "waybar"}` — sends a POSIX signal via `pkill`.
-- `{"type": "cmd", "cmd": "hyprctl reload"}` — runs a shell command with `NORESTART_APP`, `NORESTART_EVENT`, and `NORESTART_PATHS` env vars.
-- `{"type": "restart"}` — restarts the wrapped process (used with `norestart run`).
+---
+
+## Limitations & honesty (Vesktop, Floorp, Zen)
+
+**norestart** can only hot-apply what an app's runtime allows without restarting:
+
+- **Vesktop / Vencord**: Themes and runtime CSS/settings can be reloaded live via a hook/SDK, but **Vencord custom plugins are compiled into the bundle at build time** — changing plugin code still requires a rebuild and restart unless you build a dynamic loader.
+- **Floorp / Firefox**: Watching `~/.floorp` ignores noisy directories (`cache2`, `*.sqlite-wal`, `*.sqlite-shm`, etc.), and a standard WebExtension can react to bus events, **but standard WebExtensions cannot reload `userChrome.css` / `userContent.css`**. Reloading chrome CSS live requires a privileged loader such as `fx-autoconfig` (or similar chrome JS bridge).
+- **Zen Browser**: Zen only reads `chrome/userChrome.css` at startup (and newer Zen doesn't use `toolkit.legacyUserProfileCustomizations.stylesheets`), so live CSS reload requires Style Editor, Sine, or a privileged `nsIStyleSheetService` UserScript.
 
 ---
 
 ## Local Event Bus API
 
 - `GET /health` — returns `{"ok": true, "subscribers": N}`
-- `GET /events?app=<name>` — Server-Sent Events stream of live change events
+- `GET /events?app=<name>` — Server-Sent Events stream of live change events (returns `204 No Content` on auth failure when `Accept: text/event-stream` is set so native `EventSource` stops reconnecting)
 - `POST /emit` — trigger an event manually (`{"app": "...", "event": "manual", "paths": [...]}`)
 - `POST /ack` — SDK reports whether hot-apply succeeded (`{"app": "...", "applied": true, "message": "..."}`)
+- `GET /history` — returns recent events and acks (requires token when auth is enabled)
 
-The bus binds to `127.0.0.1` by default and supports optional Bearer / query token auth via `"token"` in `norestart.json` or `--token`.
+### Security model
+
+- Binds to `127.0.0.1` by default and validates that `Host` is loopback (prevents DNS rebinding).
+- Never sends `Access-Control-Allow-Origin: *`; only reflects loopback `Origin` headers and rejects untrusted web origins with `403 Forbidden`.
+- Supports optional token auth via `"token"` in `norestart.json`, `--token`, or `NORESTART_TOKEN` using constant-time comparison. `sdk/js/norestart.js` prefers `fetch()` streaming with `Authorization: Bearer <token>` and only falls back to `?token=` if native `EventSource` must be used.
+- Strips `\r`, `\n`, and `\x00` from event fields and serialized SSE lines to prevent event/frame injection.
 
 ---
 

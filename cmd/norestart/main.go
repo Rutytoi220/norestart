@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -23,7 +25,15 @@ import (
 	"github.com/Rutytoi220/norestart/internal/watcher"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
+
+func randomToken() (string, error) {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -45,6 +55,10 @@ func main() {
 		err = cmdRun(os.Args[2:])
 	case "emit":
 		err = cmdEmit(os.Args[2:])
+	case "status":
+		err = cmdStatus(os.Args[2:])
+	case "doctor":
+		err = cmdDoctor(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Printf("norestart v%s\n", version)
 	case "help", "-h", "--help":
@@ -71,6 +85,8 @@ Usage:
   norestart serve [--listen addr] [--token tok]             Run only the local SSE event bus
   norestart run [-c file] [--watch path] -- <command...>    Run an app with NORESTART_* env vars
   norestart emit --app <name> [--url http://127.0.0.1:4747] Manually trigger a live reload event
+  norestart status [--url http://127.0.0.1:4747]            Show bus subscribers, recent events & acks
+  norestart doctor [-c file]                                Validate config, watched paths & tools
   norestart version                                         Print version
 
 Examples:
@@ -124,9 +140,13 @@ func cmdPresets() {
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := fs.String("listen", config.DefaultListen, "listen address")
-	token := fs.String("token", "", "optional shared auth token")
+	token := fs.String("token", os.Getenv("NORESTART_TOKEN"), "optional shared auth token")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	if *token == "" {
+		fmt.Fprintln(os.Stderr, "warning: norestart serve running without auth token (set --token or NORESTART_TOKEN to require Bearer auth)")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -176,6 +196,11 @@ func cmdWatch(args []string) error {
 	}
 	if *token != "" {
 		cfg.Token = *token
+	} else if cfg.Token == "" {
+		cfg.Token = os.Getenv("NORESTART_TOKEN")
+	}
+	if cfg.Token == "" {
+		fmt.Fprintln(os.Stderr, "warning: norestart watch running without auth token (set --token, NORESTART_TOKEN, or config \"token\" to require Bearer auth)")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -273,6 +298,12 @@ func cmdRun(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if cfg.Token == "" {
+		if tok, err := randomToken(); err == nil {
+			cfg.Token = tok
+		}
+	}
+
 	b := bus.New(cfg.Listen, cfg.Token)
 	b.SetCallbacks(nil, func(ack bus.Ack) {
 		fmt.Printf("[ack] app=%s applied=%v %s\n", ack.App, ack.Applied, ack.Message)
@@ -364,11 +395,12 @@ func startWatchers(ctx context.Context, cfg *config.Config, runner *apply.Runner
 		fmt.Printf("  watching %-12s paths=%v apply=%d step(s)\n", app.Name, app.Watch, len(app.Apply))
 		go func() {
 			opts := watcher.Options{
-				Paths:    app.Watch,
-				Include:  app.Include,
-				Exclude:  app.Exclude,
-				Interval: time.Duration(app.IntervalMs) * time.Millisecond,
-				Debounce: time.Duration(app.DebounceMs) * time.Millisecond,
+				Paths:      app.Watch,
+				Include:    app.Include,
+				Exclude:    app.Exclude,
+				Interval:   time.Duration(app.IntervalMs) * time.Millisecond,
+				Debounce:   time.Duration(app.DebounceMs) * time.Millisecond,
+				HashDedupe: app.HashDedupe,
 			}
 			_ = watcher.Watch(ctx, opts, func(ch watcher.Change) {
 				ev := bus.Event{
@@ -391,7 +423,7 @@ func cmdEmit(args []string) error {
 	url := fs.String("url", "http://"+config.DefaultListen, "norestart bus URL")
 	app := fs.String("app", "", "target app name")
 	event := fs.String("event", "manual", "event kind")
-	token := fs.String("token", "", "optional shared auth token")
+	token := fs.String("token", os.Getenv("NORESTART_TOKEN"), "optional shared auth token")
 	var paths multiFlag
 	fs.Var(&paths, "path", "changed path (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -429,5 +461,125 @@ func cmdEmit(args []string) error {
 		return fmt.Errorf("emit failed with status %d", resp.StatusCode)
 	}
 	fmt.Printf("emitted %s event for app=%q\n", *event, *app)
+	return nil
+}
+
+func cmdStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	url := fs.String("url", "http://"+config.DefaultListen, "norestart bus URL")
+	token := fs.String("token", os.Getenv("NORESTART_TOKEN"), "optional shared auth token")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	endpoint := strings.TrimRight(*url, "/") + "/history"
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	if *token != "" {
+		req.Header.Set("Authorization", "Bearer "+*token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("connect to %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("status check failed with HTTP %d", resp.StatusCode)
+	}
+	var res struct {
+		OK          bool        `json:"ok"`
+		Subscribers int         `json:"subscribers"`
+		Events      []bus.Event `json:"events"`
+		Acks        []bus.Ack   `json:"acks"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return err
+	}
+	fmt.Printf("norestart bus: ok=%v subscribers=%d events=%d acks=%d\n", res.OK, res.Subscribers, len(res.Events), len(res.Acks))
+	if len(res.Events) > 0 {
+		fmt.Println("Recent events:")
+		start := len(res.Events) - 5
+		if start < 0 {
+			start = 0
+		}
+		for _, ev := range res.Events[start:] {
+			fmt.Printf("  %s  app=%s event=%s files=%d\n", ev.Timestamp.Format("15:04:05"), ev.App, ev.Event, len(ev.Paths))
+		}
+	}
+	if len(res.Acks) > 0 {
+		fmt.Println("Recent acks:")
+		start := len(res.Acks) - 5
+		if start < 0 {
+			start = 0
+		}
+		for _, a := range res.Acks[start:] {
+			fmt.Printf("  app=%s applied=%v %s\n", a.App, a.Applied, a.Message)
+		}
+	}
+	return nil
+}
+
+func cmdDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	cfgPath := fs.String("c", "", "config file path (default: norestart.json)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	path := *cfgPath
+	if path == "" {
+		found, err := config.FindDefault()
+		if err != nil {
+			return err
+		}
+		path = found
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("config: OK (%s, %d app(s))\n", path, len(cfg.Apps))
+	warnings := 0
+	for _, app := range cfg.Apps {
+		fmt.Printf("\n[%s] debounce=%dms interval=%dms hash_dedupe=%v\n", app.Name, app.DebounceMs, app.IntervalMs, app.HashDedupe)
+		for _, wp := range app.Watch {
+			expanded := config.ExpandPath(wp)
+			if _, err := os.Stat(expanded); err != nil {
+				fmt.Printf("  WARN watch path missing: %s\n", expanded)
+				warnings++
+			} else {
+				fmt.Printf("  OK   watch path: %s\n", expanded)
+			}
+		}
+		for _, step := range app.Apply {
+			switch strings.ToLower(step.Type) {
+			case "signal":
+				if _, err := exec.LookPath("pkill"); err != nil {
+					fmt.Printf("  WARN signal step needs pkill (not found in PATH)\n")
+					warnings++
+				} else {
+					fmt.Printf("  OK   signal %s -> %s (pkill found)\n", step.Signal, step.Process)
+				}
+			case "cmd":
+				fields := strings.Fields(step.Cmd)
+				if len(fields) > 0 {
+					if _, err := exec.LookPath(fields[0]); err != nil {
+						fmt.Printf("  WARN cmd binary not found in PATH: %s\n", fields[0])
+						warnings++
+					} else {
+						fmt.Printf("  OK   cmd binary: %s\n", fields[0])
+					}
+				}
+			default:
+				fmt.Printf("  OK   apply step: %s\n", step.Type)
+			}
+		}
+	}
+	if warnings > 0 {
+		fmt.Printf("\ndoctor finished with %d warning(s).\n", warnings)
+	} else {
+		fmt.Println("\ndoctor finished: all checks OK.")
+	}
 	return nil
 }
