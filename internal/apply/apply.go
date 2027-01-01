@@ -9,8 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/Rutytoi220/norestart/internal/bus"
@@ -34,11 +34,37 @@ func NewRunner(b *bus.Server) *Runner {
 	}
 }
 
-// Execute runs all configured apply steps for an event and returns human-readable log lines.
+// Execute runs optional validate_cmd first, then all configured apply steps.
+// If validate_cmd exits non-zero or times out, reload is aborted and the running app is untouched.
 func (r *Runner) Execute(ctx context.Context, app config.AppConfig, ev bus.Event) ([]string, error) {
 	var logs []string
-	var firstErr error
 
+	if strings.TrimSpace(app.ValidateCmd) != "" {
+		out, err := r.runValidate(ctx, app, ev)
+		if err != nil {
+			msg := fmt.Sprintf("validate %q: FAILED (%v)", app.ValidateCmd, err)
+			if out != "" {
+				msg += " -> " + out
+			}
+			logs = append(logs, msg)
+			if r.Bus != nil {
+				r.Bus.RecordAck(bus.Ack{
+					App:     app.Name,
+					Applied: false,
+					Status:  bus.AckStatusError,
+					Message: msg,
+				})
+			}
+			return logs, fmt.Errorf("validation failed: %w", err)
+		}
+		vmsg := fmt.Sprintf("validate %q: ok", app.ValidateCmd)
+		if out != "" {
+			vmsg += " -> " + out
+		}
+		logs = append(logs, vmsg)
+	}
+
+	var firstErr error
 	for _, step := range app.Apply {
 		switch strings.ToLower(step.Type) {
 		case "bus", "sdk":
@@ -69,7 +95,7 @@ func (r *Runner) Execute(ctx context.Context, app config.AppConfig, ev bus.Event
 			}
 
 		case "cmd":
-			out, err := r.doCmd(ctx, step, ev)
+			out, err := r.doCmd(ctx, step.Cmd, ev)
 			if err != nil {
 				logs = append(logs, fmt.Sprintf("cmd %q: FAILED (%v)", step.Cmd, err))
 				if firstErr == nil {
@@ -107,6 +133,16 @@ func (r *Runner) Execute(ctx context.Context, app config.AppConfig, ev bus.Event
 	return logs, firstErr
 }
 
+func (r *Runner) runValidate(ctx context.Context, app config.AppConfig, ev bus.Event) (string, error) {
+	timeoutMs := app.ValidateTimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = config.DefaultValidateTimeoutMs
+	}
+	vctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	return r.doCmd(vctx, app.ValidateCmd, ev)
+}
+
 func (r *Runner) doHTTP(ctx context.Context, step config.ApplyStep, ev bus.Event) error {
 	body, err := json.Marshal(ev)
 	if err != nil {
@@ -131,71 +167,19 @@ func (r *Runner) doHTTP(ctx context.Context, step config.ApplyStep, ev bus.Event
 	return nil
 }
 
-func (r *Runner) doSignal(step config.ApplyStep) error {
-	sig, err := parseSignal(step.Signal)
-	if err != nil {
-		return err
-	}
-	if runtime.GOOS == "windows" {
-		return fmt.Errorf("POSIX signals are not supported on windows")
-	}
-	if step.Process == "" {
-		return fmt.Errorf("signal step requires process name")
-	}
-	cmd := exec.Command("pkill", "-"+sigName(sig), "-f", step.Process)
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("pkill -%s -f %s: %w", sigName(sig), step.Process, err)
-	}
-	return nil
-}
-
-func (r *Runner) doCmd(ctx context.Context, step config.ApplyStep, ev bus.Event) (string, error) {
+func (r *Runner) doCmd(ctx context.Context, cmdStr string, ev bus.Event) (string, error) {
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(ctx, "cmd", "/C", step.Cmd)
+		cmd = exec.CommandContext(ctx, "cmd", "/C", cmdStr)
 	} else {
-		cmd = exec.CommandContext(ctx, "sh", "-c", step.Cmd)
+		cmd = exec.CommandContext(ctx, "sh", "-c", cmdStr)
 	}
 	cmd.Env = append(os.Environ(),
 		"NORESTART_APP="+ev.App,
 		"NORESTART_EVENT="+ev.Event,
+		"NORESTART_EVENT_ID="+strconv.FormatUint(ev.ID, 10),
 		"NORESTART_PATHS="+strings.Join(ev.Paths, string(os.PathListSeparator)),
 	)
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
-}
-
-func parseSignal(name string) (syscall.Signal, error) {
-	s := strings.ToUpper(strings.TrimPrefix(strings.TrimSpace(name), "SIG"))
-	switch s {
-	case "HUP":
-		return syscall.SIGHUP, nil
-	case "USR1":
-		return syscall.SIGUSR1, nil
-	case "USR2":
-		return syscall.SIGUSR2, nil
-	case "INT":
-		return syscall.SIGINT, nil
-	case "TERM":
-		return syscall.SIGTERM, nil
-	default:
-		return 0, fmt.Errorf("unsupported signal %q (use HUP, USR1, USR2, INT, or TERM)", name)
-	}
-}
-
-func sigName(sig syscall.Signal) string {
-	switch sig {
-	case syscall.SIGHUP:
-		return "HUP"
-	case syscall.SIGUSR1:
-		return "USR1"
-	case syscall.SIGUSR2:
-		return "USR2"
-	case syscall.SIGINT:
-		return "INT"
-	case syscall.SIGTERM:
-		return "TERM"
-	default:
-		return "HUP"
-	}
 }

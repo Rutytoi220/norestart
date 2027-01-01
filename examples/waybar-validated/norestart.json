@@ -1,0 +1,17 @@
+{
+  "listen": "127.0.0.1:4747",
+  "apps": [
+    {
+      "name": "waybar",
+      "watch": ["~/.config/waybar"],
+      "include": ["config*", "*.css", "*.json*"],
+      "debounce_ms": 200,
+      "hash_dedupe": true,
+      "validate_cmd": "jq empty ~/.config/waybar/config.jsonc 2>/dev/null || true",
+      "validate_timeout_ms": 3000,
+      "apply": [
+        { "type": "signal", "signal": "SIGUSR2", "process": "waybar" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+[package]
+name = "norestart-sdk"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency drop-in Rust client SDK for norestart"
+
+[lib]
+name = "norestart"
+path = "norestart.rs"

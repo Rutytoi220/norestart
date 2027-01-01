@@ -36,10 +36,13 @@ type Options struct {
 	Interval   time.Duration
 	Debounce   time.Duration
 	HashDedupe bool // skip modify events when file contents are byte-for-byte identical
+	Poll       bool // force polling backend even on Linux (e.g. NFS/FUSE/VM mounts)
 }
 
-// Watch polls the configured paths and emits debounced Change batches.
-// It uses zero external dependencies and works uniformly on Linux, macOS, and Windows.
+const maxHashBytes = 4 * 1024 * 1024 // 4 MiB cap to keep watching fast on large assets
+
+// Watch monitors the configured paths using native Linux inotify by default,
+// or polling on non-Linux systems and when opts.Poll is true.
 func Watch(ctx context.Context, opts Options, onChange func(Change)) error {
 	if opts.Interval <= 0 {
 		opts.Interval = 400 * time.Millisecond
@@ -50,130 +53,41 @@ func Watch(ctx context.Context, opts Options, onChange func(Change)) error {
 	if len(opts.Exclude) == 0 {
 		opts.Exclude = config.DefaultExcludePatterns()
 	}
-
-	expanded := make([]string, 0, len(opts.Paths))
-	for _, p := range opts.Paths {
-		expanded = append(expanded, config.ExpandPath(p))
+	if opts.Poll {
+		return watchPoll(ctx, opts, onChange)
 	}
-
-	prev := snapshot(expanded, opts.Include, opts.Exclude, opts.HashDedupe)
-	ticker := time.NewTicker(opts.Interval)
-	defer ticker.Stop()
-
-	var (
-		pending      = make(map[string]string) // path -> kind
-		debounceTick *time.Timer
-		debounceCh   <-chan time.Time
-	)
-
-	flush := func() {
-		if len(pending) == 0 {
-			return
-		}
-		paths := make([]string, 0, len(pending))
-		kinds := make(map[string]bool)
-		for p, k := range pending {
-			paths = append(paths, p)
-			kinds[k] = true
-		}
-		sort.Strings(paths)
-		kind := "mixed"
-		if len(kinds) == 1 {
-			for k := range kinds {
-				kind = k
-			}
-		}
-		pending = make(map[string]string)
-		onChange(Change{
-			Kind:      kind,
-			Paths:     paths,
-			Timestamp: time.Now().UTC(),
-		})
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			if debounceTick != nil {
-				debounceTick.Stop()
-			}
-			return ctx.Err()
-
-		case <-debounceCh:
-			debounceCh = nil
-			flush()
-
-		case <-ticker.C:
-			curr := snapshot(expanded, opts.Include, opts.Exclude, false)
-			changed := false
-
-			for p, st := range curr {
-				old, ok := prev[p]
-				if !ok {
-					if opts.HashDedupe {
-						if h, ok := fileHash(p); ok {
-							st.hash, st.hashed = h, true
-							curr[p] = st
-						}
-					}
-					pending[p] = "create"
-					changed = true
-				} else if old.size != st.size || old.modTime != st.modTime {
-					// Optional content-hash dedupe: ignore mtime-only touches when bytes didn't change.
-					if opts.HashDedupe && old.size == st.size && old.hashed {
-						h, ok := fileHash(p)
-						if !ok {
-							// Preserve cached hash on transient read error mid-atomic-save; retry next tick.
-							st.hash, st.hashed = old.hash, true
-							curr[p] = st
-							continue
-						}
-						st.hash, st.hashed = h, true
-						curr[p] = st
-						if h == old.hash {
-							continue
-						}
-					} else if opts.HashDedupe {
-						if h, ok := fileHash(p); ok {
-							st.hash, st.hashed = h, true
-							curr[p] = st
-						}
-					}
-					if _, exists := pending[p]; !exists {
-						pending[p] = "modify"
-					}
-					changed = true
-				} else if opts.HashDedupe && old.hashed {
-					// Preserve cached hash without re-reading unchanged files.
-					st.hash, st.hashed = old.hash, true
-					curr[p] = st
-				}
-			}
-			for p := range prev {
-				if _, ok := curr[p]; !ok {
-					pending[p] = "remove"
-					changed = true
-				}
-			}
-
-			prev = curr
-			if changed {
-				if debounceTick != nil {
-					debounceTick.Stop()
-				}
-				debounceTick = time.NewTimer(opts.Debounce)
-				debounceCh = debounceTick.C
-			}
-		}
-	}
+	return watchNative(ctx, opts, onChange)
 }
 
-const maxHashBytes = 4 * 1024 * 1024 // 4 MiB cap to keep polling fast on large assets
+func flushPending(pending map[string]string, onChange func(Change)) {
+	if len(pending) == 0 {
+		return
+	}
+	paths := make([]string, 0, len(pending))
+	kinds := make(map[string]bool)
+	for p, k := range pending {
+		paths = append(paths, p)
+		kinds[k] = true
+		delete(pending, p)
+	}
+	sort.Strings(paths)
+	kind := "mixed"
+	if len(kinds) == 1 {
+		for k := range kinds {
+			kind = k
+		}
+	}
+	onChange(Change{
+		Kind:      kind,
+		Paths:     paths,
+		Timestamp: time.Now().UTC(),
+	})
+}
 
 func fileHash(path string) ([sha256.Size]byte, bool) {
 	var zero [sha256.Size]byte
 	fi, err := os.Stat(path)
-	if err != nil || fi.Size() > maxHashBytes {
+	if err != nil || fi.IsDir() || fi.Size() > maxHashBytes {
 		return zero, false
 	}
 	f, err := os.Open(path)
@@ -253,6 +167,16 @@ func snapshot(roots, include, exclude []string, computeHash bool) map[string]fil
 		})
 	}
 	return state
+}
+
+func shouldTrack(path string, include, exclude []string) bool {
+	if matchExclude(path, exclude) {
+		return false
+	}
+	if len(include) > 0 && !matchInclude(path, include) {
+		return false
+	}
+	return true
 }
 
 func matchExclude(path string, patterns []string) bool {

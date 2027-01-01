@@ -100,3 +100,45 @@ func TestParseSignalValidation(t *testing.T) {
 		t.Fatal("expected unsupported signal error for SIGKILL")
 	}
 }
+
+func TestValidateCmdAbortAndPass(t *testing.T) {
+	b := bus.New("127.0.0.1:0", "")
+	var recorded []bus.Ack
+	b.SetCallbacks(nil, func(a bus.Ack) {
+		recorded = append(recorded, a)
+	})
+	runner := NewRunner(b)
+	ev := bus.Event{App: "waybar", Event: "modify", Paths: []string{"/tmp/config.jsonc"}}
+
+	// Failing validate_cmd must abort apply step and record error ACK.
+	appFail := config.AppConfig{
+		Name:        "waybar",
+		ValidateCmd: "exit 1",
+		Apply:       []config.ApplyStep{{Type: "cmd", Cmd: "echo SHOULD_NOT_RUN"}},
+	}
+	logs, err := runner.Execute(context.Background(), appFail, ev)
+	if err == nil {
+		t.Fatal("expected validation error to abort Execute")
+	}
+	joined := strings.Join(logs, " | ")
+	if strings.Contains(joined, "SHOULD_NOT_RUN") {
+		t.Fatalf("apply step should not have run after failed validate_cmd: %s", joined)
+	}
+	if len(recorded) != 1 || recorded[0].Status != bus.AckStatusError {
+		t.Fatalf("expected error ACK to be recorded, got %+v", recorded)
+	}
+
+	// Passing validate_cmd must proceed to apply step.
+	appPass := config.AppConfig{
+		Name:        "waybar",
+		ValidateCmd: "true",
+		Apply:       []config.ApplyStep{{Type: "cmd", Cmd: "echo APPLIED_OK"}},
+	}
+	logs, err = runner.Execute(context.Background(), appPass, ev)
+	if err != nil {
+		t.Fatalf("unexpected error on passing validate_cmd: %v", err)
+	}
+	if !strings.Contains(strings.Join(logs, " | "), "APPLIED_OK") {
+		t.Fatalf("expected apply step output after passing validate_cmd, got %v", logs)
+	}
+}

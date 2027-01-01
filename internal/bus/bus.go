@@ -4,60 +4,110 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Event is the universal payload emitted over HTTP/JSON + SSE to any connected app SDK.
+// SchemaVersion is the wire protocol version emitted in every v1 event.
+const SchemaVersion = 1
+
+// DefaultMaxBodyBytes limits JSON bodies for POST /emit and POST /ack.
+const DefaultMaxBodyBytes = 64 * 1024
+
+// Standardized ACK status values for Protocol v1.
+const (
+	AckStatusOK              = "ok"
+	AckStatusPartial         = "partial"
+	AckStatusError           = "error"
+	AckStatusRestartRequired = "restart_required"
+)
+
+// Event is the universal v1 payload emitted over HTTP/JSON + SSE to any connected app SDK.
 type Event struct {
-	Type      string    `json:"type"`                // "change", "reload", "ping"
-	App       string    `json:"app,omitempty"`       // app name filter
-	Event     string    `json:"event,omitempty"`     // "create", "modify", "remove", "mixed", "manual"
-	Paths     []string  `json:"paths,omitempty"`     // changed file paths
-	Timestamp time.Time `json:"timestamp"`
+	SchemaVersion int       `json:"schema_version"`
+	ID            uint64    `json:"id"`
+	Revision      uint64    `json:"revision"`
+	Type          string    `json:"type"`                // "change", "reload", "ping"
+	App           string    `json:"app,omitempty"`       // app name filter
+	Event         string    `json:"event,omitempty"`     // "create", "modify", "remove", "mixed", "manual"
+	Paths         []string  `json:"paths,omitempty"`     // changed file paths
+	Timestamp     time.Time `json:"timestamp"`
 }
 
-// Ack is sent by an SDK back to norestart after handling an event.
+// Ack is sent by an SDK (or apply validator) back to norestart after handling an event.
 type Ack struct {
 	App     string `json:"app"`
 	Applied bool   `json:"applied"`
+	Status  string `json:"status,omitempty"` // "ok", "partial", "error", "restart_required"
 	Message string `json:"message,omitempty"`
 }
 
 type subscriber struct {
-	app string
-	ch  chan Event
+	app     string
+	ch      chan Event
+	done    chan struct{}
+	once    sync.Once
+	dropped bool
 }
 
-// Server is a tiny loopback-only HTTP/JSON + SSE event bus.
-// Any language or runtime (JS/Electron, Floorp/Firefox WebExtensions, Python, Go, Rust, Bash)
-// can subscribe to live change events with zero dependencies.
+func (sub *subscriber) closeDone() {
+	sub.once.Do(func() {
+		sub.dropped = true
+		close(sub.done)
+	})
+}
+
+// Server is a lightweight HTTP/JSON + SSE event bus supporting Unix domain sockets
+// (default on Linux/macOS) and TCP loopback dual-mode.
 type Server struct {
-	addr    string
-	token   string
-	mu      sync.RWMutex
-	subs    map[*subscriber]struct{}
-	history []Event
-	acks    []Ack
-	maxHist int
-	srv     *http.Server
-	onAck   func(Ack)
-	onEmit  func(Event)
+	addr              string
+	socketPath        string
+	enableTCP         bool
+	token             string
+	mu                sync.RWMutex
+	subs              map[*subscriber]struct{}
+	history           []Event
+	acks              []Ack
+	nextID            uint64
+	revision          uint64
+	maxHist           int
+	maxBodyBytes      int64
+	subBufSize        int
+	heartbeatInterval time.Duration
+	tcpSrv            *http.Server
+	unixSrv           *http.Server
+	onAck             func(Ack)
+	onEmit            func(Event)
 }
 
-// New creates a new Bus server.
+// New creates a TCP loopback Bus server (v0.2.0-compatible constructor).
 func New(addr, token string) *Server {
 	return &Server{
-		addr:    addr,
-		token:   token,
-		subs:    make(map[*subscriber]struct{}),
-		maxHist: 50,
+		addr:              addr,
+		enableTCP:         addr != "",
+		token:             token,
+		subs:              make(map[*subscriber]struct{}),
+		maxHist:           50,
+		maxBodyBytes:      DefaultMaxBodyBytes,
+		subBufSize:        32,
+		heartbeatInterval: 15 * time.Second,
 	}
+}
+
+// NewDual creates a Bus server supporting Unix domain socket and optional TCP loopback.
+func NewDual(socketPath, tcpAddr, token string) *Server {
+	s := New(tcpAddr, token)
+	s.socketPath = socketPath
+	s.enableTCP = tcpAddr != ""
+	return s
 }
 
 // SetCallbacks installs optional hooks for acknowledgements and emitted events.
@@ -66,22 +116,25 @@ func (s *Server) SetCallbacks(onEmit func(Event), onAck func(Ack)) {
 	s.onAck = onAck
 }
 
-// Addr returns the configured address (updated with actual port after Start).
+// Addr returns the bound TCP address ("" if TCP is disabled).
 func (s *Server) Addr() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.addr
 }
 
-// Start binds and begins serving HTTP/SSE in the background.
+// SocketPath returns the configured Unix socket path ("" if disabled).
+func (s *Server) SocketPath() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.socketPath
+}
+
+// Start binds configured listeners (Unix socket and/or TCP loopback) and serves until ctx is cancelled.
 func (s *Server) Start(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.addr)
-	if err != nil {
-		return fmt.Errorf("listen %s: %w", s.addr, err)
+	if s.socketPath == "" && !s.enableTCP {
+		return errors.New("bus has neither Unix socket nor TCP listener enabled")
 	}
-	s.mu.Lock()
-	s.addr = ln.Addr().String()
-	s.mu.Unlock()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
@@ -90,20 +143,60 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/ack", s.handleAck)
 	mux.HandleFunc("/history", s.handleHistory)
 
-	s.srv = &http.Server{Handler: s.securityMiddleware(mux)}
+	var startedUnix bool
+	var unixLn net.Listener
+
+	if s.socketPath != "" {
+		ln, err := listenUnix(s.socketPath)
+		if err != nil {
+			return err
+		}
+		unixLn = ln
+		startedUnix = true
+		s.unixSrv = &http.Server{Handler: s.securityMiddleware(true, mux)}
+		go func() {
+			_ = s.unixSrv.Serve(ln)
+		}()
+	}
+
+	if s.enableTCP {
+		ln, err := net.Listen("tcp", s.addr)
+		if err != nil {
+			if startedUnix {
+				_ = s.unixSrv.Close()
+				_ = os.Remove(s.socketPath)
+			}
+			return fmt.Errorf("listen %s: %w", s.addr, err)
+		}
+		s.mu.Lock()
+		s.addr = ln.Addr().String()
+		s.mu.Unlock()
+		s.tcpSrv = &http.Server{Handler: s.securityMiddleware(false, mux)}
+		go func() {
+			_ = s.tcpSrv.Serve(ln)
+		}()
+	}
+
+	sockToRemove := s.socketPath
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = s.srv.Shutdown(shutCtx)
-	}()
-	go func() {
-		_ = s.srv.Serve(ln)
+		if s.tcpSrv != nil {
+			_ = s.tcpSrv.Shutdown(shutCtx)
+		}
+		if s.unixSrv != nil {
+			_ = s.unixSrv.Shutdown(shutCtx)
+		}
+		if unixLn != nil && sockToRemove != "" {
+			_ = os.Remove(sockToRemove)
+		}
 	}()
 	return nil
 }
 
-// Publish broadcasts a sanitized event to matching subscribers and returns how many received it.
+// Publish assigns monotonic v1 ID/revision, records into history, and broadcasts non-blockingly.
+// Slow subscribers whose bounded buffer is full are evicted rather than stalling the bus.
 func (s *Server) Publish(ev Event) int {
 	ev = sanitizeEvent(ev)
 	if ev.Timestamp.IsZero() {
@@ -112,12 +205,19 @@ func (s *Server) Publish(ev Event) int {
 	if ev.Type == "" {
 		ev.Type = "change"
 	}
+	ev.SchemaVersion = SchemaVersion
+
 	s.mu.Lock()
+	s.nextID++
+	s.revision++
+	ev.ID = s.nextID
+	ev.Revision = s.revision
 	s.history = append(s.history, ev)
 	if len(s.history) > s.maxHist {
 		s.history = s.history[len(s.history)-s.maxHist:]
 	}
 	count := 0
+	var toEvict []*subscriber
 	for sub := range s.subs {
 		if sub.app != "" && ev.App != "" && sub.app != ev.App {
 			continue
@@ -126,11 +226,56 @@ func (s *Server) Publish(ev Event) int {
 		case sub.ch <- ev:
 			count++
 		default:
-			// slow consumer; skip rather than blocking the watcher
+			toEvict = append(toEvict, sub)
 		}
+	}
+	for _, sub := range toEvict {
+		delete(s.subs, sub)
+		sub.closeDone()
 	}
 	s.mu.Unlock()
 	return count
+}
+
+// RecordAck sanitizes, normalizes status, appends to history, and invokes onAck callback.
+func (s *Server) RecordAck(ack Ack) Ack {
+	ack.App = sanitizeLine(ack.App)
+	ack.Message = sanitizeLine(ack.Message)
+	status, applied := NormalizeAckStatus(ack.Status, ack.Applied)
+	ack.Status = status
+	ack.Applied = applied
+
+	s.mu.Lock()
+	s.acks = append(s.acks, ack)
+	if len(s.acks) > s.maxHist {
+		s.acks = s.acks[len(s.acks)-s.maxHist:]
+	}
+	cb := s.onAck
+	s.mu.Unlock()
+
+	if cb != nil {
+		cb(ack)
+	}
+	return ack
+}
+
+// NormalizeAckStatus maps legacy bool applied or v1 status strings to canonical values.
+func NormalizeAckStatus(status string, applied bool) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case AckStatusOK:
+		return AckStatusOK, true
+	case AckStatusPartial:
+		return AckStatusPartial, false
+	case AckStatusError:
+		return AckStatusError, false
+	case AckStatusRestartRequired:
+		return AckStatusRestartRequired, false
+	default:
+		if applied {
+			return AckStatusOK, true
+		}
+		return AckStatusError, false
+	}
 }
 
 // SubscriberCount returns the number of currently connected SSE clients.
@@ -202,12 +347,16 @@ func isAllowedOrigin(origin string) bool {
 	return isLoopbackHost(u.Host)
 }
 
-func (s *Server) securityMiddleware(next http.Handler) http.Handler {
+// securityMiddleware enforces Host (TCP only) and Origin checks explicitly based on listener type.
+// It never inspects RemoteAddr, so Unix sockets with portless `Host: localhost` work cleanly.
+func (s *Server) securityMiddleware(isUnix bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Prevent DNS rebinding by rejecting non-loopback Host headers.
-		if !isLoopbackHost(r.Host) {
-			http.Error(w, "forbidden host", http.StatusForbidden)
-			return
+		if !isUnix {
+			// Prevent DNS rebinding on TCP by rejecting non-loopback Host headers.
+			if !isLoopbackHost(r.Host) {
+				http.Error(w, "forbidden host", http.StatusForbidden)
+				return
+			}
 		}
 
 		// Never emit Access-Control-Allow-Origin: *.
@@ -222,6 +371,7 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Norestart-Token")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Max-Age", "7200")
 		}
 
 		if r.Method == http.MethodOptions {
@@ -256,14 +406,28 @@ func formatSSEData(ev Event) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return "data: " + sanitizeLine(string(data)) + "\n\n", nil
+	line := sanitizeLine(string(data))
+	if ev.ID > 0 {
+		return fmt.Sprintf("id: %d\ndata: %s\n\n", ev.ID, line), nil
+	}
+	return "data: " + line + "\n\n", nil
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	subs := len(s.subs)
+	rev := s.revision
+	sock := s.socketPath
+	tcp := s.enableTCP
+	s.mu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok":          true,
-		"subscribers": s.SubscriberCount(),
+		"ok":             true,
+		"schema_version": SchemaVersion,
+		"subscribers":    subs,
+		"revision":       rev,
+		"socket":         sock,
+		"tcp":            tcp,
 	})
 }
 
@@ -288,11 +452,38 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	sub := &subscriber{
-		app: sanitizeLine(r.URL.Query().Get("app")),
-		ch:  make(chan Event, 32),
+	appFilter := sanitizeLine(r.URL.Query().Get("app"))
+	lastIDRaw := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if lastIDRaw == "" {
+		lastIDRaw = strings.TrimSpace(r.URL.Query().Get("last_event_id"))
 	}
+	var lastID uint64
+	if lastIDRaw != "" {
+		if parsed, err := strconv.ParseUint(lastIDRaw, 10, 64); err == nil {
+			lastID = parsed
+		}
+	}
+
+	bufSize := s.subBufSize
+	if bufSize <= 0 {
+		bufSize = 32
+	}
+	sub := &subscriber{
+		app:  appFilter,
+		ch:   make(chan Event, bufSize),
+		done: make(chan struct{}),
+	}
+
+	// Register subscriber and snapshot replay events under the same lock to avoid gaps.
+	var replay []Event
 	s.mu.Lock()
+	if lastID > 0 {
+		for _, ev := range s.history {
+			if ev.ID > lastID && (appFilter == "" || ev.App == "" || ev.App == appFilter) {
+				replay = append(replay, ev)
+			}
+		}
+	}
 	s.subs[sub] = struct{}{}
 	s.mu.Unlock()
 	defer func() {
@@ -301,26 +492,48 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}()
 
-	// Initial comment so clients confirm the stream is live.
-	_, _ = fmt.Fprintf(w, ": connected\n\n")
+	// Initial retry hint and connected comment so clients confirm the stream is live.
+	_, _ = fmt.Fprintf(w, "retry: 2000\n: connected\n\n")
 	flusher.Flush()
 
-	heartbeat := time.NewTicker(15 * time.Second)
+	// Replay missed events if client supplied Last-Event-ID.
+	for _, ev := range replay {
+		frame, err := formatSSEData(ev)
+		if err != nil {
+			continue
+		}
+		if _, err := fmt.Fprint(w, frame); err != nil {
+			return
+		}
+		flusher.Flush()
+	}
+
+	interval := s.heartbeatInterval
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	heartbeat := time.NewTicker(interval)
 	defer heartbeat.Stop()
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-sub.done:
+			return
 		case <-heartbeat.C:
-			_, _ = fmt.Fprintf(w, ": ping\n\n")
+			if _, err := fmt.Fprintf(w, ": ping\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		case ev := <-sub.ch:
 			frame, err := formatSSEData(ev)
 			if err != nil {
 				continue
 			}
-			_, _ = fmt.Fprint(w, frame)
+			if _, err := fmt.Fprint(w, frame); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
@@ -335,8 +548,18 @@ func (s *Server) handleEmit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	maxBody := s.maxBodyBytes
+	if maxBody <= 0 {
+		maxBody = DefaultMaxBodyBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 	var ev Event
 	if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -370,24 +593,27 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	maxBody := s.maxBodyBytes
+	if maxBody <= 0 {
+		maxBody = DefaultMaxBodyBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 	var ack Ack
 	if err := json.NewDecoder(r.Body).Decode(&ack); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	ack.App = sanitizeLine(ack.App)
-	ack.Message = sanitizeLine(ack.Message)
-	s.mu.Lock()
-	s.acks = append(s.acks, ack)
-	if len(s.acks) > s.maxHist {
-		s.acks = s.acks[len(s.acks)-s.maxHist:]
-	}
-	s.mu.Unlock()
-	if s.onAck != nil {
-		s.onAck(ack)
-	}
+	ack = s.RecordAck(ack)
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":     true,
+		"status": ack.Status,
+	})
 }
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
@@ -399,12 +625,15 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	events := append([]Event(nil), s.history...)
 	acks := append([]Ack(nil), s.acks...)
 	subs := len(s.subs)
+	rev := s.revision
 	s.mu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok":          true,
-		"subscribers": subs,
-		"events":      events,
-		"acks":        acks,
+		"ok":             true,
+		"schema_version": SchemaVersion,
+		"revision":       rev,
+		"subscribers":    subs,
+		"events":         events,
+		"acks":           acks,
 	})
 }

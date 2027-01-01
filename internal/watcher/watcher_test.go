@@ -221,3 +221,40 @@ func TestWatchLargeFileFallsBackToMtimeSize(t *testing.T) {
 		t.Fatal("large file fell silent instead of falling back to mtime/size")
 	}
 }
+
+func TestWatchPollModeAndDynamicSubdir(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Poll mode explicitly forced
+	pollCh := make(chan Change, 4)
+	go func() {
+		_ = Watch(ctx, Options{
+			Paths:    []string{dir},
+			Interval: 40 * time.Millisecond,
+			Debounce: 60 * time.Millisecond,
+			Poll:     true,
+		}, func(ch Change) {
+			pollCh <- ch
+		})
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+	sub := filepath.Join(dir, "nested")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nestedFile := filepath.Join(sub, "plugin.js")
+	if err := os.WriteFile(nestedFile, []byte("export default 1;"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ch := <-pollCh:
+		if len(ch.Paths) != 1 || ch.Paths[0] != nestedFile {
+			t.Fatalf("expected nested file change in poll mode, got %+v", ch)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for nested file change in poll mode")
+	}
+}

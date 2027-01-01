@@ -5,7 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +40,9 @@ func TestBusSSEAndEmit(t *testing.T) {
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
+	if !scanner.Scan() || scanner.Text() != "retry: 2000" {
+		t.Fatalf("expected initial retry hint, got %q", scanner.Text())
+	}
 	if !scanner.Scan() || !strings.HasPrefix(scanner.Text(), ": connected") {
 		t.Fatalf("expected initial connected comment, got %q", scanner.Text())
 	}
@@ -274,5 +281,173 @@ func TestHistoryEndpointAndRingBuffer(t *testing.T) {
 	}
 	if !out.OK || len(out.Events) != 3 {
 		t.Fatalf("expected capped history of 3 events, got %d", len(out.Events))
+	}
+}
+
+func TestUnixSocketHostWithoutPortAndPerms(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix sockets not supported on windows")
+	}
+	dir := filepath.Join(t.TempDir(), "nr")
+	sockPath := filepath.Join(dir, "norestart.sock")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := NewDual(sockPath, "", "tok-unix")
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("start unix bus: %v", err)
+	}
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("expected dir mode 0700, got %o", perm)
+	}
+	sockInfo, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := sockInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected socket mode 0600, got %o", perm)
+	}
+
+	// Refuse starting a second listener on the same live socket.
+	srv2 := NewDual(sockPath, "", "tok-unix")
+	if err := srv2.Start(ctx); err == nil {
+		t.Fatal("expected error when socket is already live")
+	}
+
+	// Portless Host: localhost (like curl --unix-socket) must succeed.
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sockPath)
+		},
+	}
+	client := &http.Client{Transport: tr}
+	req, _ := http.NewRequest(http.MethodGet, "http://localhost/health", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("unix /health failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on unix socket, got %d", resp.StatusCode)
+	}
+
+	// Verify graceful shutdown removes socket.
+	cancel()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sockPath); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("expected socket file to be removed on shutdown")
+}
+
+func TestLastEventIDReplayAndSlowSubscriberEviction(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := New("127.0.0.1:0", "")
+	srv.subBufSize = 2
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	baseURL := "http://" + srv.Addr()
+
+	// Publish 3 events -> IDs 1, 2, 3.
+	srv.Publish(Event{App: "demo", Event: "modify", Paths: []string{"1.css"}})
+	srv.Publish(Event{App: "demo", Event: "modify", Paths: []string{"2.css"}})
+	srv.Publish(Event{App: "demo", Event: "modify", Paths: []string{"3.css"}})
+
+	// Connect with Last-Event-ID: 1 -> must replay events 2 and 3.
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/events?app=demo", nil)
+	req.Header.Set("Last-Event-ID", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	scanner := bufio.NewScanner(resp.Body)
+	var replayed []Event
+	deadline := time.After(2 * time.Second)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "data: ") {
+				var ev Event
+				if err := json.Unmarshal([]byte(line[6:]), &ev); err == nil {
+					replayed = append(replayed, ev)
+					if len(replayed) == 2 {
+						return
+					}
+				}
+			}
+		}
+	}()
+	select {
+	case <-readDone:
+	case <-deadline:
+		t.Fatalf("timed out waiting for replay, got %d event(s)", len(replayed))
+	}
+	if replayed[0].ID != 2 || replayed[1].ID != 3 {
+		t.Fatalf("expected replayed IDs [2, 3], got [%d, %d]", replayed[0].ID, replayed[1].ID)
+	}
+
+	// Slow subscriber eviction: register a subscriber whose channel is never drained.
+	slow := &subscriber{app: "demo", ch: make(chan Event, 1), done: make(chan struct{})}
+	srv.mu.Lock()
+	srv.subs[slow] = struct{}{}
+	srv.mu.Unlock()
+	srv.Publish(Event{App: "demo", Event: "modify"})
+	srv.Publish(Event{App: "demo", Event: "modify"})
+	select {
+	case <-slow.done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected slow subscriber to be evicted non-blockingly")
+	}
+}
+
+func TestMaxBodyCapAndCORSMaxAge(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := New("127.0.0.1:0", "")
+	srv.maxBodyBytes = 128
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	baseURL := "http://" + srv.Addr()
+
+	// Oversized /emit JSON must return 413.
+	big := []byte(`{"app":"` + strings.Repeat("a", 256) + `"}`)
+	resp, err := http.Post(baseURL+"/emit", "application/json", bytes.NewReader(big))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized emit body, got %d", resp.StatusCode)
+	}
+
+	// Allowed loopback OPTIONS preflight must include Access-Control-Max-Age: 7200.
+	req, _ := http.NewRequest(http.MethodOptions, baseURL+"/events", nil)
+	req.Header.Set("Origin", "http://127.0.0.1:3000")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.Header.Get("Access-Control-Max-Age") != "7200" {
+		t.Fatalf("expected Access-Control-Max-Age: 7200, got %q", resp.Header.Get("Access-Control-Max-Age"))
 	}
 }

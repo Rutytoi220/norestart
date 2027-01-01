@@ -1,0 +1,9 @@
+{
+  "name": "norestart-sdk",
+  "version": "0.3.0",
+  "description": "Zero-dependency drop-in JavaScript/TypeScript client SDK for norestart",
+  "main": "norestart.js",
+  "types": "norestart.d.ts",
+  "license": "MIT",
+  "files": ["norestart.js", "norestart.d.ts"]
+}

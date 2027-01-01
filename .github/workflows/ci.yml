@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  go-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: go vet ./...
+      - run: go test -race -v ./...
+
+  cross-compile:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 go build -o /tmp/norestart-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/norestart
+
+  sdks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: JS syntax check
+        run: node --check sdk/js/norestart.js && node --check examples/js-app/app.js
+      - name: Python syntax check
+        run: python3 -m py_compile sdk/python/norestart.py examples/python-app/app.py
+      - name: Rust SDK tests
+        run: rustc --test --edition 2021 sdk/rust/norestart.rs -o /tmp/norestart_rs_test && /tmp/norestart_rs_test && rm -f /tmp/norestart_rs_test
+      - name: C single-header compile check
+        run: cc -std=c99 -Wall -Wextra -Werror examples/c-app/main.c -o /tmp/norestart_c_example && rm -f /tmp/norestart_c_example
+      - name: Shell syntax check
+        run: bash -n sdk/shell/norestart.sh

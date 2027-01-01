@@ -2,18 +2,18 @@
 
 Stop restarting your apps just to apply changes.
 
-**norestart** is a tiny, universal live-reload and hot-apply engine designed to work with **any app** — from **Vesktop** and **Electron** apps, to **Floorp / Firefox**, **native desktop apps** (Waybar, Hyprland, etc.), **Python / Go / Node / Shell** tools, and anything else you can drop 10 lines of code into.
+**norestart** (`v0.3.0`, Protocol `v1`) is a zero-dependency, CGO-free universal live-reload and hot-apply engine designed to work with **any app** — from **Node / Python / Go / Rust / C / Lua / Shell** apps you drop an SDK into, to **Waybar / Hyprland / Dunst**, **Electron / Vesktop**, and **Floorp / Zen**.
 
 ---
 
 ## How it works (for *any* app)
 
-Apps normally require a restart because they only read plugins, themes, and config once at startup. **norestart** bridges that gap using one simple, universal loopback protocol (`HTTP/JSON + Server-Sent Events` on `127.0.0.1:4747`) plus pluggable apply strategies:
+Apps normally require a restart because they only read plugins, themes, and config once at startup. **norestart** bridges that gap using **Protocol v1** ([`sdk/PROTOCOL.md`](sdk/PROTOCOL.md)) over a **Unix domain socket** (default on Linux/macOS: `$XDG_RUNTIME_DIR/norestart/norestart.sock`, mode `0600` in a `0700` dir) **plus TCP loopback fallback** (`127.0.0.1:4747`), with pluggable apply strategies:
 
 | Tier | How you hook it up | What happens on file change |
 | :--- | :--- | :--- |
-| **1. Drop-in SDK** *(true hot-apply)* | Copy one zero-dep file from [`sdk/`](sdk/) into your app's source code and call `connect(...)` | Your app receives the changed paths live and reloads plugins/themes/config **without restarting** |
-| **2. Signals / Commands / Webhooks** *(native live reload)* | Configure `signal`, `cmd`, or `http` in `norestart.json` | Sends `SIGHUP`/`SIGUSR2`, runs a reload command (e.g. `hyprctl reload`), or POSTs to your app's endpoint |
+| **1. Drop-in SDK** *(true hot-apply)* | Run `norestart sdk <lang>` to drop one zero-dep file into your app | Your app receives Protocol v1 SSE events (with `id:` / `Last-Event-ID` replay) and reloads **without restarting** |
+| **2. Signals / Commands / Webhooks** *(native live reload)* | Configure `signal`, `cmd`, or `http` (with optional `validate_cmd`) in `norestart.json` | Validates config first, then sends `SIGHUP`/`SIGUSR2`, runs a reload command, or POSTs to your app |
 | **3. Managed restart** *(fallback)* | `norestart run --restart -- <app>` | Cleanly restarts the process only when the app has zero hot-reload hooks at all |
 
 ---
@@ -22,117 +22,51 @@ Apps normally require a restart because they only read plugins, themes, and conf
 
 ### Build
 
-Requires Go 1.24+ (zero external dependencies):
+Requires Go 1.24+ (zero external dependencies, `CGO_ENABLED=0`):
 
 ```bash
 go build -o norestart ./cmd/norestart
 ```
 
-### Generate a config & watch
+### Auto-detect & drop an SDK into any project
 
 ```bash
-./norestart presets
-./norestart init --preset vesktop   # or: floorp, electron, waybar, hyprland, generic
-./norestart watch
-```
-
-### Run any app wrapped by norestart
-
-```bash
-./norestart run --app my-app --watch ./plugins -- node app.js
-```
-
-`norestart run` automatically injects:
-- `NORESTART_URL` (e.g. `http://127.0.0.1:4747`)
-- `NORESTART_APP`
-- `NORESTART_TOKEN` (if configured)
-
-### Manually trigger a reload
-
-```bash
-./norestart emit --app vesktop --path ~/.config/vesktop/plugins/my-plugin.js
+./norestart init --detect        # detects Cargo.toml, go.mod, pyproject.toml, package.json, etc.
+./norestart sdk list             # lists bundled SDKs: js, python, go, rust, c, lua, shell
+./norestart sdk python --out src # extracts zero-dep SDK directly from the binary
+./norestart watch                # uses native Linux inotify (pass --poll for NFS/FUSE)
 ```
 
 ---
 
-## Drop it into any app's source code
+## Drop-in SDKs (all zero-dependency, bundled in binary)
 
-Every SDK in [`sdk/`](sdk/) has **zero external dependencies**. Copy the single file you need into your app:
+| Language | File(s) | Transport |
+| :--- | :--- | :--- |
+| **JS / TS** | [`sdk/js/norestart.js`](sdk/js/norestart.js), `norestart.d.ts`, `package.json` | Node Unix socket + `fetch()` streaming + `EventSource` |
+| **Python** | [`sdk/python/norestart.py`](sdk/python/norestart.py), `pyproject.toml` | Stdlib `AF_UNIX` + TCP loopback |
+| **Go** | [`sdk/go/norestart.go`](sdk/go/norestart.go), `norestart_test.go` | Stdlib UDS + TCP loopback |
+| **Rust** | [`sdk/rust/norestart.rs`](sdk/rust/norestart.rs), `Cargo.toml` | Stdlib `UnixStream` + `TcpStream` |
+| **C / C++** | [`sdk/c/norestart.h`](sdk/c/norestart.h) (stb-style single header) | POSIX UDS + TCP loopback |
+| **Lua** | [`sdk/lua/norestart.lua`](sdk/lua/norestart.lua) | Neovim `vim.uv` pipe + `curl` fallback |
+| **Shell** | [`sdk/shell/norestart.sh`](sdk/shell/norestart.sh) | `curl --unix-socket` + TCP loopback |
 
-### JavaScript / TypeScript / Electron / Vesktop / Floorp WebExtensions
-
-Copy [`sdk/js/norestart.js`](sdk/js/norestart.js):
-
-```js
-import { connect } from "./norestart.js";
-
-connect({
-  app: "vesktop",
-  onChange: async (event) => {
-    console.log("Hot applying:", event.paths);
-    await reloadPlugins(event.paths);
-  },
-});
-```
-
-### Python
-
-Copy [`sdk/python/norestart.py`](sdk/python/norestart.py):
-
-```python
-from norestart import connect
-
-connect(
-    app="my-python-app",
-    on_change=lambda event: reload_plugins(event["paths"]),
-)
-```
-
-### Go
-
-Copy [`sdk/go/norestart.go`](sdk/go/norestart.go):
-
-```go
-go norestart.Connect(ctx, norestart.Options{
-    App: "my-go-app",
-    OnChange: func(ev norestart.Event) error {
-        return reloadConfig(ev.Paths)
-    },
-})
-```
-
-### Rust
-
-Copy [`sdk/rust/norestart.rs`](sdk/rust/norestart.rs):
-
-```rust
-mod norestart;
-
-norestart::spawn_listener("my-rust-app", |json_event| {
-    println!("Hot applying: {json_event}");
-});
-```
-
-### Shell / Bash
-
-Use [`sdk/shell/norestart.sh`](sdk/shell/norestart.sh):
-
-```bash
-./sdk/shell/norestart.sh waybar 'pkill -SIGUSR2 waybar'
-```
+See [`sdk/PROTOCOL.md`](sdk/PROTOCOL.md) for the full v1 wire contract (`schema_version`, `id`, `revision`, `Last-Event-ID`, `ack` statuses: `ok`, `partial`, `error`, `restart_required`).
 
 ---
 
 ## Commands
 
-- `norestart init [--preset <name>] [--out norestart.json]` — create a config (`generic`, `vesktop`, `floorp`, `zen`, `electron`, `waybar`, `hyprland`, `dunst`)
+- `norestart init [--preset <name> | --detect] [--out norestart.json]` — create a config (`generic`, `vesktop`, `floorp`, `zen`, `electron`, `waybar`, `hyprland`, `dunst`)
 - `norestart presets` — list built-in presets
-- `norestart watch [-c norestart.json] [--listen addr] [--token tok]` — watch files and apply changes live
-- `norestart serve [--listen addr] [--token tok]` — run only the local SSE event bus
-- `norestart run [-c file] [--watch path] -- <command...>` — wrap an app with `NORESTART_URL`, `NORESTART_APP`, and auto-generated `NORESTART_TOKEN`
-- `norestart emit --app <name> [--path file]...` — trigger a manual reload event
-- `norestart status [--url http://127.0.0.1:4747] [--token tok]` — show subscribers, recent events, and recent acks
-- `norestart doctor [-c norestart.json]` — validate config, watched paths, and required binaries
+- `norestart sdk list` — list bundled drop-in SDKs
+- `norestart sdk <lang> [--out <dir>]` — extract an SDK into your project
+- `norestart watch [-c norestart.json] [--socket path] [--listen addr] [--no-tcp] [--poll] [--token tok]` — watch files and apply changes live
+- `norestart serve [--socket path] [--listen addr] [--no-tcp] [--token tok]` — run only the local SSE event bus
+- `norestart run [-c file] [--watch path] [--poll] -- <command...>` — wrap an app with `NORESTART_SOCKET`, `NORESTART_URL`, `NORESTART_APP`, and auto-generated `NORESTART_TOKEN`
+- `norestart emit --app <name> [--socket path] [--url url] [--path file]...` — trigger a manual reload event
+- `norestart status [--socket path] [--url url] [--token tok]` — show bus status, revision, subscribers, recent events, and ACK statuses
+- `norestart doctor [-c norestart.json]` — validate config, Unix socket / TCP health, watched paths, `validate_cmd`, and required binaries
 
 Note: the `dunst` preset uses `dunstctl reload` (not `SIGUSR1`/`SIGUSR2`, which pause/unpause Dunst).
 
@@ -145,23 +79,7 @@ Note: the `dunst` preset uses `dunstctl reload` (not `SIGUSR1`/`SIGUSR2`, which 
 - **Vesktop / Vencord**: Themes and runtime CSS/settings can be reloaded live via a hook/SDK, but **Vencord custom plugins are compiled into the bundle at build time** — changing plugin code still requires a rebuild and restart unless you build a dynamic loader.
 - **Floorp / Firefox**: Watching `~/.floorp` ignores noisy directories (`cache2`, `*.sqlite-wal`, `*.sqlite-shm`, etc.), and a standard WebExtension can react to bus events, **but standard WebExtensions cannot reload `userChrome.css` / `userContent.css`**. Reloading chrome CSS live requires a privileged loader such as `fx-autoconfig` (or similar chrome JS bridge).
 - **Zen Browser**: Zen only reads `chrome/userChrome.css` at startup (and newer Zen doesn't use `toolkit.legacyUserProfileCustomizations.stylesheets`), so live CSS reload requires Style Editor, Sine, or a privileged `nsIStyleSheetService` UserScript.
-
----
-
-## Local Event Bus API
-
-- `GET /health` — returns `{"ok": true, "subscribers": N}`
-- `GET /events?app=<name>` — Server-Sent Events stream of live change events (returns `204 No Content` on auth failure when `Accept: text/event-stream` is set so native `EventSource` stops reconnecting)
-- `POST /emit` — trigger an event manually (`{"app": "...", "event": "manual", "paths": [...]}`)
-- `POST /ack` — SDK reports whether hot-apply succeeded (`{"app": "...", "applied": true, "message": "..."}`)
-- `GET /history` — returns recent events and acks (requires token when auth is enabled)
-
-### Security model
-
-- Binds to `127.0.0.1` by default and validates that `Host` is loopback (prevents DNS rebinding).
-- Never sends `Access-Control-Allow-Origin: *`; only reflects loopback `Origin` headers and rejects untrusted web origins with `403 Forbidden`.
-- Supports optional token auth via `"token"` in `norestart.json`, `--token`, or `NORESTART_TOKEN` using constant-time comparison. `sdk/js/norestart.js` prefers `fetch()` streaming with `Authorization: Bearer <token>` and only falls back to `?token=` if native `EventSource` must be used.
-- Strips `\r`, `\n`, and `\x00` from event fields and serialized SSE lines to prevent event/frame injection.
+- **C header on Windows**: `sdk/c/norestart.h` targets POSIX sockets; WinSock2 is guarded with `#ifdef _WIN32` and not yet implemented.
 
 ---
 

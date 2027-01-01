@@ -6,28 +6,34 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
 // Config is the top-level norestart configuration file (norestart.json).
 type Config struct {
 	Listen string      `json:"listen,omitempty"` // default: 127.0.0.1:4747
+	Socket string      `json:"socket,omitempty"` // optional Unix socket path (default on Unix: $XDG_RUNTIME_DIR/norestart/norestart.sock)
+	NoTCP  bool        `json:"no_tcp,omitempty"` // disable TCP loopback listener
 	Token  string      `json:"token,omitempty"`  // optional shared token for HTTP/SSE
 	Apps   []AppConfig `json:"apps"`
 }
 
 // AppConfig defines how norestart watches and live-applies changes for one app.
 type AppConfig struct {
-	Name       string       `json:"name"`
-	Watch      []string     `json:"watch"`
-	Include    []string     `json:"include,omitempty"`
-	Exclude    []string     `json:"exclude,omitempty"`
-	DebounceMs int          `json:"debounce_ms,omitempty"` // default: 250
-	IntervalMs int          `json:"interval_ms,omitempty"` // poll interval default: 400
-	HashDedupe bool         `json:"hash_dedupe,omitempty"` // skip reloads when file bytes didn't actually change
-	Command    []string     `json:"command,omitempty"`     // optional command for `norestart run`
-	Cwd        string       `json:"cwd,omitempty"`
-	Apply      []ApplyStep  `json:"apply"`
+	Name              string      `json:"name"`
+	Watch             []string    `json:"watch"`
+	Include           []string    `json:"include,omitempty"`
+	Exclude           []string    `json:"exclude,omitempty"`
+	DebounceMs        int         `json:"debounce_ms,omitempty"`         // default: 250
+	IntervalMs        int         `json:"interval_ms,omitempty"`         // poll interval default: 400
+	HashDedupe        bool        `json:"hash_dedupe,omitempty"`         // skip reloads when file bytes didn't actually change
+	Poll              bool        `json:"poll,omitempty"`                // force polling watcher instead of native inotify
+	ValidateCmd       string      `json:"validate_cmd,omitempty"`        // optional pre-reload validation command
+	ValidateTimeoutMs int         `json:"validate_timeout_ms,omitempty"` // default: 5000
+	Command           []string    `json:"command,omitempty"`             // optional command for `norestart run`
+	Cwd               string      `json:"cwd,omitempty"`
+	Apply             []ApplyStep `json:"apply"`
 }
 
 // ApplyStep defines a single strategy for applying changes without restarting.
@@ -36,11 +42,12 @@ type ApplyStep struct {
 	URL     string            `json:"url,omitempty"`     // for type=http
 	Headers map[string]string `json:"headers,omitempty"` // for type=http
 	Signal  string            `json:"signal,omitempty"`  // for type=signal (e.g. SIGHUP, SIGUSR1)
-	Process string            `json:"process,omitempty"` // for type=signal (process name substring via pgrep/self)
+	Process string            `json:"process,omitempty"` // for type=signal (process name substring via pkill)
 	Cmd     string            `json:"cmd,omitempty"`     // for type=cmd
 }
 
 const DefaultListen = "127.0.0.1:4747"
+const DefaultValidateTimeoutMs = 5000
 
 // DefaultFileNames lists config filenames searched by default.
 var DefaultFileNames = []string{
@@ -62,6 +69,19 @@ func DefaultExcludePatterns() []string {
 		"*.sqlite-wal",
 		"*.sqlite-shm",
 	}
+}
+
+// DefaultSocketPath returns the default Unix domain socket path on Unix systems,
+// or "" on Windows.
+func DefaultSocketPath() string {
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
+		return filepath.Join(xdg, "norestart", "norestart.sock")
+	}
+	uid := os.Getuid()
+	return filepath.Join(os.TempDir(), fmt.Sprintf("norestart-%d", uid), "norestart.sock")
 }
 
 // Load reads and validates a JSON config file.
@@ -115,6 +135,9 @@ func (c *Config) ApplyDefaults() {
 		}
 		if c.Apps[i].IntervalMs <= 0 {
 			c.Apps[i].IntervalMs = 400
+		}
+		if c.Apps[i].ValidateTimeoutMs <= 0 {
+			c.Apps[i].ValidateTimeoutMs = DefaultValidateTimeoutMs
 		}
 		if len(c.Apps[i].Exclude) == 0 {
 			c.Apps[i].Exclude = DefaultExcludePatterns()
