@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -26,11 +27,12 @@ import (
 	"github.com/Rutytoi220/norestart/internal/bus"
 	"github.com/Rutytoi220/norestart/internal/config"
 	"github.com/Rutytoi220/norestart/internal/presets"
+	"github.com/Rutytoi220/norestart/internal/preview"
 	"github.com/Rutytoi220/norestart/internal/watcher"
 	"github.com/Rutytoi220/norestart/sdk"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 func randomToken() (string, error) {
 	b := make([]byte, 24)
@@ -66,6 +68,10 @@ func main() {
 		err = cmdStatus(os.Args[2:])
 	case "doctor":
 		err = cmdDoctor(os.Args[2:])
+	case "preview":
+		err = cmdPreview(os.Args[2:])
+	case "proxy":
+		err = cmdProxy(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Printf("norestart v%s\n", version)
 	case "help", "-h", "--help":
@@ -96,6 +102,8 @@ Usage:
   norestart emit --app <name> [--socket path] [--url url]             Manually trigger a live reload event
   norestart status [--socket path] [--url url] [--token tok]          Show bus status, events & ACK statuses
   norestart doctor [-c file]                                          Validate config, sockets, paths & tools
+  norestart preview <dir> [--port 3000] [--host 127.0.0.1] [--poll]   Zero-line static Live Preview (CSS hot-swap)
+  norestart proxy <upstream-url> [--port 3000] [--watch dir] [--poll] Reverse-proxy any dev server with live reload
   norestart version                                                   Print version
 
 Examples:
@@ -857,4 +865,109 @@ func cmdDoctor(args []string) error {
 		fmt.Println("\ndoctor finished: all checks OK.")
 	}
 	return nil
+}
+
+func splitFlagAndPositional(args []string) (pos []string, flags []string) {
+	// Allow `preview <dir> --port 3000` as well as `preview --port 3000 <dir>`
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			flags = append(flags, a)
+			if !strings.Contains(a, "=") && (a == "--port" || a == "-port" || a == "--host" || a == "-host" || a == "--watch" || a == "-watch") && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		} else {
+			pos = append(pos, a)
+		}
+	}
+	return pos, flags
+}
+
+func cmdPreview(args []string) error {
+	pos, flagArgs := splitFlagAndPositional(args)
+	fs := flag.NewFlagSet("preview", flag.ContinueOnError)
+	port := fs.Int("port", 3000, "port to listen on")
+	host := fs.String("host", "127.0.0.1", "host interface to bind (loopback default)")
+	poll := fs.Bool("poll", false, "force polling file watcher")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	dir := "."
+	if len(pos) > 0 {
+		dir = pos[0]
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(absDir)
+	if err != nil || !info.IsDir() {
+		return fmt.Errorf("preview directory not found: %s", absDir)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	hub := preview.NewHub()
+	go func() {
+		_ = watcher.Watch(ctx, watcher.Options{
+			Paths:    []string{absDir},
+			Debounce: 120 * time.Millisecond,
+			Poll:     *poll,
+		}, func(ch watcher.Change) {
+			fmt.Printf("[preview] %s: %s\n", ch.Kind, strings.Join(ch.Paths, ", "))
+			hub.Broadcast(ch.Paths)
+		})
+	}()
+
+	addr := net.JoinHostPort(*host, fmt.Sprintf("%d", *port))
+	fmt.Printf("norestart preview v%s serving %s at http://%s\n", version, absDir, addr)
+	return preview.ListenAndServe(ctx, addr, preview.NewStaticHandler(absDir, hub))
+}
+
+func cmdProxy(args []string) error {
+	pos, flagArgs := splitFlagAndPositional(args)
+	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
+	port := fs.Int("port", 3000, "local proxy port")
+	host := fs.String("host", "127.0.0.1", "host interface to bind (loopback default)")
+	watchDir := fs.String("watch", ".", "directory to watch for reload events")
+	poll := fs.Bool("poll", false, "force polling file watcher")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return fmt.Errorf("usage: norestart proxy http://127.0.0.1:<upstream> [--port 3000] [--watch dir]")
+	}
+	rawUpstream := pos[0]
+	upstream, err := url.Parse(rawUpstream)
+	if err != nil || upstream.Scheme == "" || upstream.Host == "" {
+		return fmt.Errorf("invalid upstream URL: %s", rawUpstream)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	hub := preview.NewHub()
+	if *watchDir != "" {
+		absDir, err := filepath.Abs(*watchDir)
+		if err == nil {
+			if info, err := os.Stat(absDir); err == nil && info.IsDir() {
+				go func() {
+					_ = watcher.Watch(ctx, watcher.Options{
+						Paths:    []string{absDir},
+						Debounce: 120 * time.Millisecond,
+						Poll:     *poll,
+					}, func(ch watcher.Change) {
+						fmt.Printf("[proxy] %s: %s\n", ch.Kind, strings.Join(ch.Paths, ", "))
+						hub.Broadcast(ch.Paths)
+					})
+				}()
+			}
+		}
+	}
+
+	addr := net.JoinHostPort(*host, fmt.Sprintf("%d", *port))
+	fmt.Printf("norestart proxy v%s forwarding http://%s -> %s\n", version, addr, upstream.String())
+	return preview.ListenAndServe(ctx, addr, preview.NewProxyHandler(upstream, hub))
 }

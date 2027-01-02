@@ -67,6 +67,8 @@ See [`sdk/PROTOCOL.md`](sdk/PROTOCOL.md) for the full v1 wire contract (`schema_
 - `norestart emit --app <name> [--socket path] [--url url] [--path file]...` — trigger a manual reload event
 - `norestart status [--socket path] [--url url] [--token tok]` — show bus status, revision, subscribers, recent events, and ACK statuses
 - `norestart doctor [-c norestart.json]` — validate config, Unix socket / TCP health, watched paths, `validate_cmd`, and required binaries
+- `norestart preview <dir> [--port 3000] [--host 127.0.0.1] [--poll]` — zero-line static Live Preview (CSS hot-swap without reload; scroll-preserving reload for HTML/JS)
+- `norestart proxy <upstream-url> [--port 3000] [--watch dir] [--poll]` — reverse-proxy any local dev server with zero-line SSE live reload injection (skips compressed responses; warns on strict `Content-Security-Policy` headers)
 
 Note: the `dunst` preset uses `dunstctl reload` (not `SIGUSR1`/`SIGUSR2`, which pause/unpause Dunst).
 
