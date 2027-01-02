@@ -48,9 +48,12 @@ If the server was started with a token (`--token`, `NORESTART_TOKEN`, or `"token
   "app": "my-app",
   "event": "modify",
   "paths": ["/abs/path/to/file.css"],
+  "payload": {"trackhashes": ["abc123"]},
   "timestamp": "2027-01-01T12:00:00Z"
 }
 ```
+
+- `payload` (optional): arbitrary valid JSON delta (compacted to single-line JSON on `POST /emit` so SSE `data:` framing stays intact; invalid JSON returns `400 Bad Request`).
 
 SSE wire frame:
 

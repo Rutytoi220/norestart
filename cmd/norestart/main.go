@@ -32,7 +32,7 @@ import (
 	"github.com/Rutytoi220/norestart/sdk"
 )
 
-const version = "0.4.0"
+const version = "0.4.1"
 
 func randomToken() (string, error) {
 	b := make([]byte, 24)

@@ -451,3 +451,75 @@ func TestMaxBodyCapAndCORSMaxAge(t *testing.T) {
 		t.Fatalf("expected Access-Control-Max-Age: 7200, got %q", resp.Header.Get("Access-Control-Max-Age"))
 	}
 }
+
+func TestEmitPayloadRoundTripAndInvalidJSON(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := New("127.0.0.1:0", "")
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	baseURL := "http://" + srv.Addr()
+
+	// Subscribe to SSE stream
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/events?app=sw-tui", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	// Valid multi-line JSON payload must be compacted & round-tripped
+	body := []byte("{\n  \"app\": \"sw-tui\",\n  \"event\": \"favorite_toggled\",\n  \"payload\": {\n    \"trackhashes\": [\"h1\", \"h2\"],\n    \"added\": true\n  }\n}")
+	emitResp, err := http.Post(baseURL+"/emit", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitResp.Body.Close()
+	if emitResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid payload emit, got %d", emitResp.StatusCode)
+	}
+
+	// Read from SSE
+	scanner := bufio.NewScanner(resp.Body)
+	var sseEv Event
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "data: ") {
+			if err := json.Unmarshal([]byte(line[6:]), &sseEv); err != nil {
+				t.Fatalf("invalid SSE JSON: %v (%s)", err, line)
+			}
+			break
+		}
+	}
+	if sseEv.Event != "favorite_toggled" || string(sseEv.Payload) != `{"trackhashes":["h1","h2"],"added":true}` {
+		t.Fatalf("unexpected SSE event payload: %+v raw=%s", sseEv, string(sseEv.Payload))
+	}
+
+	// Check /history preserves payload
+	histResp, err := http.Get(baseURL + "/history")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer histResp.Body.Close()
+	var hist struct {
+		Events []Event `json:"events"`
+	}
+	if err := json.NewDecoder(histResp.Body).Decode(&hist); err != nil {
+		t.Fatal(err)
+	}
+	if len(hist.Events) == 0 || string(hist.Events[len(hist.Events)-1].Payload) != `{"trackhashes":["h1","h2"],"added":true}` {
+		t.Fatalf("expected payload in /history, got %+v", hist.Events)
+	}
+
+	// Invalid JSON must return 400
+	badResp, err := http.Post(baseURL+"/emit", "application/json", strings.NewReader(`{"app":"sw-tui","payload":{bad}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid payload JSON, got %d", badResp.StatusCode)
+	}
+}

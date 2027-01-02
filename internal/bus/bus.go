@@ -1,6 +1,7 @@
 package bus
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -32,14 +33,15 @@ const (
 
 // Event is the universal v1 payload emitted over HTTP/JSON + SSE to any connected app SDK.
 type Event struct {
-	SchemaVersion int       `json:"schema_version"`
-	ID            uint64    `json:"id"`
-	Revision      uint64    `json:"revision"`
-	Type          string    `json:"type"`                // "change", "reload", "ping"
-	App           string    `json:"app,omitempty"`       // app name filter
-	Event         string    `json:"event,omitempty"`     // "create", "modify", "remove", "mixed", "manual"
-	Paths         []string  `json:"paths,omitempty"`     // changed file paths
-	Timestamp     time.Time `json:"timestamp"`
+	SchemaVersion int             `json:"schema_version"`
+	ID            uint64          `json:"id"`
+	Revision      uint64          `json:"revision"`
+	Type          string          `json:"type"`                // "change", "reload", "ping"
+	App           string          `json:"app,omitempty"`       // app name filter
+	Event         string          `json:"event,omitempty"`     // "create", "modify", "remove", "mixed", "manual"
+	Paths         []string        `json:"paths,omitempty"`     // changed file paths
+	Payload       json.RawMessage `json:"payload,omitempty"`   // optional typed JSON delta payload
+	Timestamp     time.Time       `json:"timestamp"`
 }
 
 // Ack is sent by an SDK (or apply validator) back to norestart after handling an event.
@@ -398,6 +400,14 @@ func sanitizeEvent(ev Event) Event {
 		}
 		ev.Paths = clean
 	}
+	if len(ev.Payload) > 0 {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, ev.Payload); err == nil {
+			ev.Payload = json.RawMessage(compact.Bytes())
+		} else {
+			ev.Payload = nil
+		}
+	}
 	return ev
 }
 
@@ -562,6 +572,18 @@ func (s *Server) handleEmit(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 		return
+	}
+	if len(ev.Payload) > 0 {
+		if !json.Valid(ev.Payload) {
+			http.Error(w, "invalid payload json", http.StatusBadRequest)
+			return
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, ev.Payload); err != nil {
+			http.Error(w, "invalid payload json", http.StatusBadRequest)
+			return
+		}
+		ev.Payload = json.RawMessage(compact.Bytes())
 	}
 	ev = sanitizeEvent(ev)
 	if ev.Event == "" {
