@@ -86,3 +86,9 @@ Note: the `dunst` preset uses `dunstctl reload` (not `SIGUSR1`/`SIGUSR2`, which 
 ## License
 
 MIT
+
+## One-Line Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Rutytoi220/norestart/main/install.sh | bash
+```
